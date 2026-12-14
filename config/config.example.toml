@@ -1,0 +1,83 @@
+# Configuración de ejemplo para sentinel (~/.config/sentinel/config.toml)
+# Basada en la arquitectura y perfiles reales definidos en PLAN.md y DECISIONES.md (D-04).
+
+[general]
+language = "es"
+default_duration = "60m"
+timer_mode = "active_time"          # "active_time" (pausa en apagado/suspensión/bloqueo) | "wall_clock"
+capture_monitors = "all"            # "all" (recomendado para setup doble monitor HDMI-A-1 + eDP-1) | "active"
+
+[supervisor]
+enabled = true
+provider = "gemini"
+model = "gemini-2.5-flash"
+interval_min_sec = 180              # 3 minutos
+interval_max_sec = 420              # 7 minutos (promedio ~5 min)
+burst_frames = 3                    # 3 capturas separadas por 4 segundos (t=0s, +4s, +8s)
+burst_spacing_sec = 4
+max_image_width = 2304              # Escala 3840x1232 -> 2304x739 WebP en RAM (~140 KB/frame)
+confidence_threshold = 0.75
+
+[penalties]
+first_strike = "freeze_timer"       # Pausa el reloj hasta que un re-chequeo (60-90s) confirme vuelta al trabajo
+repeat_strike_add_minutes = 5       # Desde el 2do strike: pausa el reloj + suma 5 min + minimiza ventana distractora
+insistence_close_threshold = 3      # Cierre limpio si intentas abrir una app bloqueada 3 veces en 20s
+insistence_window_sec = 20          # Ventana temporal en segundos para contabilizar insistencia
+
+[exit_gate]
+max_ai_attempts = 3                 # Límite anti-rigidez antes de habilitar desbloqueo por reflexión + cooldown
+offline_min_chars = 250             # Fallback si no hay internet al llegar a 00:00
+offline_cooldown_sec = 60
+
+[emergency]
+ai_timeout_sec = 8                  # Tiempo máximo de espera a la IA antes de activar respaldo local (D-16)
+fallback_wait_sec = 30              # Espera corta + confirmación simple si no hay red/IA o la API tarda >8s
+
+[profiles.python]
+description = "Programación y estudio de Python"
+allowed_apps = [
+    # Editores / IDEs instalados en el sistema
+    "code", "com.microsoft.VSCode",
+    "antigravity", "antigravity-ide",
+    # Terminales instaladas
+    "konsole", "org.kde.konsole",
+    "kitty", "foot", "footclient",
+    # Navegadores (supervisados por IA en Fase 2+)
+    "zen", "app.zen_browser.zen",
+    "firedragon", "org.garudalinux.firedragon",
+    "firefox", "librewolf",
+    # Utilidades de apoyo
+    "dolphin", "org.kde.dolphin",
+    "okular", "org.kde.okular",
+]
+blocked_domains = [
+    "tiktok.com", "www.tiktok.com",
+    "x.com", "twitter.com",
+    "instagram.com", "www.instagram.com",
+    "facebook.com", "www.facebook.com",
+    "twitch.tv", "www.twitch.tv",
+]
+ai_guidelines = """
+Se permite programar, usar la terminal, leer documentación técnica, foros de programación
+(StackOverflow, GitHub, Reddit solo en hilos técnicos de Python/Linux), asistentes de IA
+y tutoriales de YouTube estrictamente sobre Python o herramientas de desarrollo.
+"""
+
+[profiles.estudio]
+description = "Lectura, apuntes e investigación académica"
+allowed_apps = [
+    "okular", "org.kde.okular",
+    "libreoffice", "org.libreoffice.LibreOffice",
+    "zen", "app.zen_browser.zen",
+    "firedragon", "org.garudalinux.firedragon",
+    "firefox", "librewolf",
+    "dolphin", "org.kde.dolphin",
+    "konsole", "org.kde.konsole", "kitty",
+]
+blocked_domains = [
+    "tiktok.com", "www.tiktok.com",
+    "x.com", "twitter.com",
+    "instagram.com", "www.instagram.com",
+    "twitch.tv", "www.twitch.tv",
+]
+ai_guidelines = "Permitido leer PDFs, tomar apuntes, investigar el tema declarado y ver clases/videos educativos del tema."

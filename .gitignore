@@ -1,0 +1,29 @@
+# Entornos virtuales y caché Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Secretos y estado local
+secrets.env
+.hmac_key
+session.json
+*.sock
+*.log
+
+# Editores e IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
