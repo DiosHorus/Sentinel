@@ -8,7 +8,7 @@
 [![Wayland](https://img.shields.io/badge/Wayland-KDE%20Plasma%206%20%7C%20Hyprland-blueviolet)](https://wayland.freedesktop.org/)
 [![UI](https://img.shields.io/badge/UI-PyQt6-41CD52?logo=qt&logoColor=white)](https://riverbankcomputing.com/software/pyqt/)
 [![AI](https://img.shields.io/badge/Vision%20AI-Gemini%202.5%20Flash-4285F4?logo=googlegemini&logoColor=white)](https://ai.google.dev/)
-[![Tests](https://img.shields.io/badge/pytest-122%20passed-success)](tests/)
+[![Tests](https://img.shields.io/badge/pytest-131%20passed-success)](tests/)
 
 </div>
 
@@ -106,15 +106,14 @@ stateDiagram-v2
   - `EphemeralCaptureBatch` en `/dev/shm` (`0700`) y backends `spectacle` / `grim` + compresión WebP en memoria (`src/sentinel/capture/`).
   - Gestión segura de API key en KDE Wallet (`keyring`) con respaldo `secrets.env` (`0600`), prompts blindados con filtro de privacidad y cliente `GeminiSupervisor` (`gemini-2.5-flash` con Structured Outputs) (`src/sentinel/ai/`).
   - Planificador con *jitter* aleatorio (`scheduler.py`), motor de *Strikes* graduales, logs `.jsonl` sin imágenes y comandos `sentinel auth` (`set-key`, `status`, `clear`) y `sentinel logs`.
-- **Fase 3 — Puerta de Salida / Exit Gate (Implementada, en cierre de auditoría QA):**
-  - Ventana modal nativa en **PyQt6** (`sentinel-ui` en `src/sentinel/ui/exit_gate.py`) con resumen, historial, modo Reflexión Forzada, Modo Offline y diálogo de Emergencia `D-16`.
-  - Evaluación cruzada IA contra el log `.jsonl`, estado `LOCKED_PENDING_EXPLANATION` al llegar a `00:00` y comando `sentinel unlock [--cli]`.
-  - **122 pruebas pasando** con `pytest` (`tests/`).
+- **Fase 3 — Puerta de Salida / Exit Gate (Completada y validada):**
+  - Ventana modal nativa en **PyQt6** (`sentinel-ui` en `src/sentinel/ui/exit_gate.py`) con resumen, historial, modo Reflexión Forzada (120s), Modo Offline (250 chars + 25 palabras únicas + filtro anti-relleno + 60s) y diálogo de Emergencia `D-16`.
+  - Evaluación cruzada IA contra el log `.jsonl` sin revelar pistas literales, estado `LOCKED_PENDING_EXPLANATION` al llegar a `00:00` y comando `sentinel unlock [--cli]` funcional en entornos con o sin GUI.
+  - Protección de herramientas nativas de captura/configuración en `SYSTEM_IMMUTABLE_APPS` (`spectacle`, `systemsettings`, `slurp`, `swappy`).
+  - **131 pruebas pasando** con `pytest` (`tests/`).
 
 ### 🚧 Qué falta
 
-- **Cierre de Fase 3:**
-  - Completar los últimos ajustes de auditoría QA en `server.py`, `cli.py` y `tests/test_exit_gate_phase3.py` (serialización de envíos concurrentes en `exit_gate_submit`, manejo de `/emergencia` dentro de `sentinel unlock --cli` y re-validación final de QA).
 - **Fase 4 — Endurecimiento Antitrampas y `/etc/hosts` (Pendiente):**
   - Unidad `systemd --user` (`sentineld.service`) ligada a `graphical-session.target`.
   - Micro-servicio privilegiado `sentinel-guard.service` (`root`, sin red ni IA) para custodiar `/var/lib/sentinel/session.json`, vigilar que `sentineld` no sea detenido en sesiones activas y gestionar el bloqueo atómico en `/etc/hosts` con el dominio canario DoH (`use-application-dns.net`) y limpieza automática al arranque.
@@ -140,7 +139,7 @@ Sentinel/
 │   ├── compositors/                # Adaptadores KWin 6 (JS + D-Bus) e Hyprland (IPC)
 │   ├── daemon/                     # Demonio asyncio, state machine, power monitor y scheduler
 │   └── ui/                         # Puerta de Salida modal en PyQt6 (`sentinel-ui`)
-└── tests/                          # Suite de pruebas unitarias e integración (122 tests)
+└── tests/                          # Suite de pruebas unitarias e integración (131 tests)
 ```
 
 ---

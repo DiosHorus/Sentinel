@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import threading
+import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -1433,3 +1435,671 @@ def test_pyqt6_exit_gate_window_and_emergency_dialog_offscreen(
         window.close()
         window.deleteLater()
         app.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# 9. Pruebas de Regresión Ronda 1 QA ([C-1]: [A-1], [A-2], [B-1], [B-2])
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _slow_unix_ipc_server(
+    socket_path: Path,
+    *,
+    response: IPCResponse,
+    release_event: threading.Event,
+    received_event: threading.Event,
+) -> Iterator[None]:
+    """Servidor AF_UNIX mínimo que recibe una petición NDJSON y retiene la respuesta hasta `release_event`."""
+    socket_path.parent.mkdir(parents=True, exist_ok=True)
+    if socket_path.exists():
+        socket_path.unlink()
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(socket_path))
+    srv.listen(4)
+    srv.settimeout(0.2)
+    stop_flag = threading.Event()
+    payload = response.to_ndjson()
+
+    def _serve() -> None:
+        while not stop_flag.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2.0)
+                try:
+                    data = b""
+                    while b"\n" not in data:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    received_event.set()
+                    release_event.wait(timeout=5.0)
+                    conn.sendall(payload)
+                except OSError:
+                    pass
+
+    thread = threading.Thread(target=_serve, name="sentinel-slow-ipc-test", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop_flag.set()
+        release_event.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        thread.join(timeout=3.0)
+        socket_path.unlink(missing_ok=True)
+
+
+def _pump_qt_until(app: Any, predicate: Callable[[], bool], *, timeout_sec: float = 4.0) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    app.processEvents()
+    return predicate()
+
+
+def test_pyqt6_qthread_lifecycle_slow_socket_and_multiturn_prefill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regresión [A-1] y [A-2]: ciclo de vida QThread sin SIGABRT + pre-relleno multi-turno."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QCloseEvent, QKeyEvent
+    from PyQt6.QtWidgets import QApplication, QDialog
+
+    import sentinel.ui.exit_gate as exit_gate_mod
+    from sentinel.ui.exit_gate import EmergencyDialog, ExitGateWindow
+
+    existing_app = QApplication.instance()
+    app = existing_app if isinstance(existing_app, QApplication) else QApplication(["sentinel-ui"])
+
+    # 1) EmergencyDialog con socket lento en vuelo: Esc / reject / closeEvent bloqueados mientras _busy=True
+    em_sock = tmp_path / "slow_emergency.sock"
+    em_release = threading.Event()
+    em_received = threading.Event()
+    em_resp = IPCResponse(
+        ok=True,
+        data={
+            "unlocked": True,
+            "ai_approved": True,
+            "fallback_required": False,
+            "message": "Emergencia aprobada.",
+        },
+    )
+
+    with _slow_unix_ipc_server(
+        em_sock,
+        response=em_resp,
+        release_event=em_release,
+        received_event=em_received,
+    ):
+        dialog = EmergencyDialog(socket_path=em_sock)
+        try:
+            dialog.reason_input.setText("Llamada médica familiar urgente")
+            dialog._on_evaluate_clicked()
+            assert em_received.wait(timeout=3.0), "El worker no llegó al socket lento."
+            assert dialog._busy is True
+            assert len(exit_gate_mod._RUNNING_WORKERS) >= 1
+
+            # Esc, reject() y closeEvent() deben bloquearse mientras _busy=True sin destruir el hilo
+            esc_ev = QKeyEvent(
+                QEvent.Type.KeyPress,
+                Qt.Key.Key_Escape,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            dialog.keyPressEvent(esc_ev)
+            assert esc_ev.isAccepted() is False
+
+            dialog.reject()
+            assert dialog.result() == 0
+
+            close_ev = QCloseEvent()
+            dialog.closeEvent(close_ev)
+            assert close_ev.isAccepted() is False
+            assert dialog.is_unlocked is False
+
+            # Liberar respuesta -> accept() / done() completan limpiamente y _RUNNING_WORKERS queda vacío
+            em_release.set()
+            assert _pump_qt_until(
+                app,
+                lambda: dialog.is_unlocked and len(exit_gate_mod._RUNNING_WORKERS) == 0,
+            )
+            assert dialog.result() == int(QDialog.DialogCode.Accepted)
+        finally:
+            dialog.deleteLater()
+            app.processEvents()
+
+    # 1b) Destrucción forzada de EmergencyDialog vía done(0) con worker en vuelo (sin SIGABRT)
+    em_sock_2 = tmp_path / "slow_emergency_done.sock"
+    em_release_2 = threading.Event()
+    em_received_2 = threading.Event()
+    with _slow_unix_ipc_server(
+        em_sock_2,
+        response=em_resp,
+        release_event=em_release_2,
+        received_event=em_received_2,
+    ):
+        dialog2 = EmergencyDialog(socket_path=em_sock_2)
+        dialog2.reason_input.setText("Incidente eléctrico doméstico")
+        dialog2._on_evaluate_clicked()
+        assert em_received_2.wait(timeout=3.0)
+        assert len(exit_gate_mod._RUNNING_WORKERS) >= 1
+
+        # done() detiene timers y desconecta señales; el set global retiene el QThread vivo hasta terminar
+        dialog2.done(int(QDialog.DialogCode.Rejected))
+        dialog2.deleteLater()
+        app.processEvents()
+
+        em_release_2.set()
+        assert _pump_qt_until(app, lambda: len(exit_gate_mod._RUNNING_WORKERS) == 0)
+
+    # 2) ExitGateWindow: pre-relleno multi-turno [A-2] + socket lento en vuelo [A-1]
+    eg_sock = tmp_path / "slow_exit_gate.sock"
+    eg_release = threading.Event()
+    eg_received = threading.Event()
+    eg_resp = IPCResponse(
+        ok=True,
+        data={
+            "unlocked": True,
+            "decision": str(ExitGateDecision.APPROVE),
+            "outcome": str(SessionOutcome.COMPLETED),
+            "message": "Explicación aprobada.",
+        },
+    )
+
+    turn_1 = "Implementé rutas asíncronas en FastAPI usando dependencias."
+    turn_2 = "Corregí timeouts en el cliente httpx y validé esquemas JSON."
+    turn_3 = "Ejecuté pytest en Konsole verificando todos los casos límite."
+    assert not is_substantive_third_attempt(turn_3).valid
+    assert is_substantive_third_attempt(f"{turn_1} {turn_2} {turn_3}").valid
+
+    with _slow_unix_ipc_server(
+        eg_sock,
+        response=eg_resp,
+        release_event=eg_release,
+        received_event=eg_received,
+    ):
+        window = ExitGateWindow(socket_path=eg_sock, auto_refresh=False)
+        try:
+            # Simular 3er intento rechazado con texto actual corto (<150 chars) pero acumulado válido
+            window.explanation_input.setPlainText(turn_3)
+            window.apply_submit_payload(
+                {
+                    "unlocked": False,
+                    "decision": str(ExitGateDecision.ASK_FOLLOWUP),
+                    "message": "Límite de intentos alcanzado.",
+                    "attempts": 3,
+                    "max_ai_attempts": 3,
+                    "max_attempts_ready": True,
+                    "max_attempts_cooldown_sec": 0,
+                    "max_attempts_remaining_wait_sec": 0,
+                    "token": "force-multiturn-token",
+                    "conversation": [
+                        {"role": "user", "content": turn_1},
+                        {"role": "assistant", "content": "Detalla más."},
+                        {"role": "user", "content": turn_2},
+                        {"role": "assistant", "content": "¿Qué probaste?"},
+                        {"role": "user", "content": turn_3},
+                        {"role": "assistant", "content": "Límite de intentos alcanzado."},
+                    ],
+                }
+            )
+            assert window.force_panel.isHidden() is False
+            prefilled = window.explanation_input.toPlainText()
+            assert turn_1 in prefilled and turn_2 in prefilled and turn_3 in prefilled
+            assert is_substantive_third_attempt(prefilled).valid is True
+            assert window.force_unlock_button.isEnabled() is True
+
+            # Enviar petición real al socket lento y probar Esc/reject/closeEvent mientras _busy=True
+            window._on_submit_clicked()
+            assert eg_received.wait(timeout=3.0)
+            assert window._busy is True
+            assert len(exit_gate_mod._RUNNING_WORKERS) >= 1
+
+            esc_win = QKeyEvent(
+                QEvent.Type.KeyPress,
+                Qt.Key.Key_Escape,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            window.keyPressEvent(esc_win)
+            assert esc_win.isAccepted() is False
+
+            window.reject()
+            assert window.result() == 0
+
+            close_win = QCloseEvent()
+            window.closeEvent(close_win)
+            assert close_win.isAccepted() is False
+
+            # Liberar respuesta -> accept() / done() y _RUNNING_WORKERS vacío
+            eg_release.set()
+            assert _pump_qt_until(
+                app,
+                lambda: window.is_unlocked and len(exit_gate_mod._RUNNING_WORKERS) == 0,
+            )
+            assert window.result() == int(QDialog.DialogCode.Accepted)
+        finally:
+            window._unlocked = True
+            window.close()
+            window.deleteLater()
+            app.processEvents()
+
+    assert len(exit_gate_mod._RUNNING_WORKERS) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome_kind",
+    ["transient_error", "approve", "ask_followup"],
+)
+async def test_exit_gate_submit_race_session_becomes_idle_during_await(
+    tmp_path: Path,
+    outcome_kind: str,
+) -> None:
+    """Regresión [B-1]: si la sesión pasa a IDLE durante el await IA, responde NOT_LOCKED limpio."""
+    eval_started = asyncio.Event()
+    release_eval = asyncio.Event()
+    calls = 0
+
+    class RacingSupervisor(VisionSupervisor):
+        async def evaluate_burst(
+            self,
+            *,
+            task_description: str,
+            profile_name: str,
+            ai_guidelines: str,
+            frames: Sequence[CapturedFrame],
+            confidence_threshold: float = 0.75,
+        ) -> SupervisorEvaluation:
+            return SupervisorEvaluation(
+                verdict=SupervisionVerdict.ON_TASK,
+                confidence=0.9,
+                activity_summary="ok",
+            )
+
+        async def evaluate_emergency_reason(
+            self,
+            reason: str,
+            *,
+            task_description: str = "",
+        ) -> EmergencyDecision:
+            return EmergencyDecision(approved=True, message="Emergencia aprobada.")
+
+        async def evaluate_exit_explanation(
+            self,
+            *,
+            task_description: str,
+            profile_name: str,
+            planned_duration_seconds: int,
+            activity_timeline: Sequence[dict[str, Any]],
+            explanation: str,
+            conversation_history: Sequence[dict[str, str]] = (),
+            attempt_number: int = 1,
+            max_attempts: int = 3,
+        ) -> ExitGateEvaluation:
+            nonlocal calls
+            calls += 1
+            eval_started.set()
+            await release_eval.wait()
+            if outcome_kind == "transient_error":
+                raise AITransientError("HTTP 503 durante carrera", status_code=503)
+            if outcome_kind == "approve":
+                return ExitGateEvaluation(
+                    decision=ExitGateDecision.APPROVE,
+                    message="Aprobado tarde",
+                    contradiction_detected=False,
+                )
+            return ExitGateEvaluation(
+                decision=ExitGateDecision.ASK_FOLLOWUP,
+                message="Repregunta tardía",
+                contradiction_detected=False,
+            )
+
+    daemon, sock, comp, sm, clk = _make_phase3_daemon(
+        tmp_path / outcome_kind,
+        vision_supervisor=RacingSupervisor(),
+    )
+    await daemon.start()
+    try:
+        await _start_and_lock_session(daemon, sock, clk, duration_seconds=60)
+
+        submit_task = asyncio.create_task(
+            _send_async_ipc(
+                sock,
+                IPCAction.EXIT_GATE_SUBMIT,
+                {"explanation": "Estuve trabajando en FastAPI y pytest."},
+            )
+        )
+        await asyncio.wait_for(eval_started.wait(), timeout=3.0)
+
+        # Mientras evaluate_exit_explanation está en await, una emergencia desbloquea la sesión a IDLE
+        em_resp = await _send_async_ipc(
+            sock,
+            IPCAction.EMERGENCY_EVALUATE,
+            {"reason": "Urgencia familiar real"},
+        )
+        assert em_resp.ok is True
+        assert em_resp.data["unlocked"] is True
+        assert sm.session.state == SessionState.IDLE
+        assert comp.is_enforcing is False
+
+        release_eval.set()
+        submit_resp = await asyncio.wait_for(submit_task, timeout=3.0)
+
+        assert submit_resp.ok is False
+        assert submit_resp.error_code == "NOT_LOCKED"
+        assert submit_resp.error_code != "INTERNAL_ERROR"
+        assert daemon._offline_exit_challenge is None
+        assert calls == 1  # En fallo transitorio corta sin reintentar
+        assert sm.session.state == SessionState.IDLE
+        assert sm.session.outcome == SessionOutcome.ABORTED_EMERGENCY
+    finally:
+        await daemon.stop()
+
+
+@pytest.mark.asyncio
+async def test_exit_gate_submit_first_attempt_timeout_retries_within_budget(
+    tmp_path: Path,
+) -> None:
+    """Regresión [B-1]: timeout en try_idx=0 (cap 60%) ejecuta 1 reintento real dentro de ai_timeout_sec."""
+    call_count = 0
+
+    class FirstTimeoutThenApproveSupervisor(VisionSupervisor):
+        async def evaluate_burst(
+            self,
+            *,
+            task_description: str,
+            profile_name: str,
+            ai_guidelines: str,
+            frames: Sequence[CapturedFrame],
+            confidence_threshold: float = 0.75,
+        ) -> SupervisorEvaluation:
+            return SupervisorEvaluation(
+                verdict=SupervisionVerdict.ON_TASK,
+                confidence=0.9,
+                activity_summary="ok",
+            )
+
+        async def evaluate_emergency_reason(
+            self,
+            reason: str,
+            *,
+            task_description: str = "",
+        ) -> EmergencyDecision:
+            return EmergencyDecision(approved=True, message="ok")
+
+        async def evaluate_exit_explanation(
+            self,
+            *,
+            task_description: str,
+            profile_name: str,
+            planned_duration_seconds: int,
+            activity_timeline: Sequence[dict[str, Any]],
+            explanation: str,
+            conversation_history: Sequence[dict[str, str]] = (),
+            attempt_number: int = 1,
+            max_attempts: int = 3,
+        ) -> ExitGateEvaluation:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                await asyncio.sleep(5.0)
+            return ExitGateEvaluation(
+                decision=ExitGateDecision.APPROVE,
+                message="Aprobado en el reintento dentro del presupuesto.",
+                contradiction_detected=False,
+            )
+
+    cfg = _build_test_config(exit_ai_timeout_sec=1)
+    daemon, sock, comp, sm, clk = _make_phase3_daemon(
+        tmp_path,
+        config=cfg,
+        vision_supervisor=FirstTimeoutThenApproveSupervisor(),
+    )
+    await daemon.start()
+    try:
+        await _start_and_lock_session(daemon, sock, clk, duration_seconds=60)
+
+        t0 = time.monotonic()
+        resp = await _send_async_ipc(
+            sock,
+            IPCAction.EXIT_GATE_SUBMIT,
+            {"explanation": "Implementé endpoints asíncronos y pruebas unitarias."},
+        )
+        elapsed = time.monotonic() - t0
+
+        assert call_count == 2
+        assert resp.ok is True
+        assert resp.data["unlocked"] is True
+        assert resp.data["decision"] == str(ExitGateDecision.APPROVE)
+        assert resp.data["outcome"] == str(SessionOutcome.COMPLETED)
+        assert sm.session.state == SessionState.IDLE
+        assert comp.is_enforcing is False
+        assert elapsed < 1.5
+    finally:
+        await daemon.stop()
+
+
+@pytest.mark.asyncio
+async def test_exit_gate_force_unlock_multiturn_combined_explanation(tmp_path: Path) -> None:
+    """Regresión [B-1]: force_unlock acepta explicación 3ª <150 chars si el acumulado multi-turno cumple."""
+    turn_1 = "Implementé rutas asíncronas en FastAPI usando dependencias."
+    turn_2 = "Corregí timeouts en el cliente httpx y validé esquemas JSON."
+    turn_3 = "Ejecuté pytest en Konsole verificando todos los casos límite."
+    assert not is_substantive_third_attempt(turn_3).valid
+    assert is_substantive_third_attempt(f"{turn_1} {turn_2} {turn_3}").valid
+
+    supervisor = StubExitSupervisor(
+        exit_responses=[
+            ExitGateEvaluation(
+                decision=ExitGateDecision.ASK_FOLLOWUP,
+                message="Repregunta 1",
+                contradiction_detected=False,
+            ),
+            ExitGateEvaluation(
+                decision=ExitGateDecision.ASK_FOLLOWUP,
+                message="Repregunta 2",
+                contradiction_detected=False,
+            ),
+            ExitGateEvaluation(
+                decision=ExitGateDecision.ASK_FOLLOWUP,
+                message="Repregunta 3",
+                contradiction_detected=False,
+            ),
+        ]
+    )
+    cfg = _build_test_config(max_ai_attempts=3, max_attempts_cooldown_sec=2)
+    daemon, sock, comp, sm, clk = _make_phase3_daemon(
+        tmp_path,
+        config=cfg,
+        vision_supervisor=supervisor,
+    )
+    await daemon.start()
+    try:
+        await _start_and_lock_session(daemon, sock, clk, duration_seconds=60)
+
+        for idx, text in enumerate((turn_1, turn_2, turn_3), start=1):
+            r = await _send_async_ipc(
+                sock,
+                IPCAction.EXIT_GATE_SUBMIT,
+                {"explanation": text},
+            )
+            assert r.ok is True
+            assert r.data["attempts"] == idx
+            if idx == 3:
+                assert r.data["max_attempts_ready"] is True
+                force_token = r.data["token"]
+                assert force_token
+
+        clk.advance(2.5)
+        # Enviar únicamente la 3ª respuesta corta (<150 chars): el demonio debe combinar los turnos previos
+        unlock_resp = await _send_async_ipc(
+            sock,
+            IPCAction.EXIT_GATE_FORCE_UNLOCK,
+            {"explanation": turn_3, "token": force_token},
+        )
+        assert unlock_resp.ok is True, unlock_resp.error
+        assert unlock_resp.data["unlocked"] is True
+        assert unlock_resp.data["outcome"] == str(SessionOutcome.UNLOCKED_MAX_ATTEMPTS)
+        assert sm.session.state == SessionState.IDLE
+        assert sm.session.outcome == SessionOutcome.UNLOCKED_MAX_ATTEMPTS
+        assert sm.session.exit_explanation is not None
+        assert turn_1 in sm.session.exit_explanation
+        assert turn_2 in sm.session.exit_explanation
+        assert turn_3 in sm.session.exit_explanation
+        assert comp.is_enforcing is False
+    finally:
+        await daemon.stop()
+
+
+def test_cli_unlock_without_cli_flag_falls_back_to_terminal_headless(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regresión [C-1]: `sentinel unlock --socket ...` SIN `--cli` cae a terminal sin DISPLAY/WAYLAND_DISPLAY."""
+    _isolate_cli_env(tmp_path, monkeypatch, offline_cooldown_sec=0)
+    custom_sock = tmp_path / "custom_run" / "sentinel_alt.sock"
+    cfg = _build_test_config(offline_cooldown_sec=0)
+    supervisor = StubExitSupervisor(
+        exit_responses=[
+            ExitGateEvaluation(
+                decision=ExitGateDecision.APPROVE,
+                message="Aprobado automáticamente en modo headless.",
+                contradiction_detected=False,
+            )
+        ]
+    )
+
+    with _run_daemon_in_background_thread(
+        config=cfg,
+        socket_path=custom_sock,
+        data_dir=tmp_path / "data",
+        vision_supervisor=supervisor,
+    ) as ctx:
+        runner = CliRunner()
+        res = runner.invoke(
+            cli_module.main,
+            ["unlock", "--socket", str(custom_sock)],
+            input="Trabajé en endpoints FastAPI y validé pruebas con pytest.\n",
+        )
+        assert res.exit_code == 0, res.output
+        assert "COMPLETED" in res.output or "completada" in res.output.lower()
+        assert ctx["state_machine"].session.state == SessionState.IDLE
+        assert ctx["state_machine"].session.outcome == SessionOutcome.COMPLETED
+        assert ctx["compositor"].is_enforcing is False
+
+
+def test_cli_unlock_ask_followup_to_unlocked_max_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regresión [C-1]: flujo CLI completo ASK_FOLLOWUP x3 -> Reflexión Forzada -> UNLOCKED_MAX_ATTEMPTS."""
+    _, sock_path = _isolate_cli_env(tmp_path, monkeypatch, max_attempts_cooldown_sec=0)
+    cfg = _build_test_config(max_ai_attempts=3, max_attempts_cooldown_sec=0)
+    supervisor = StubExitSupervisor(
+        exit_responses=[
+            ExitGateEvaluation(
+                decision=ExitGateDecision.ASK_FOLLOWUP,
+                message="Aporta más detalle sobre el módulo (intento 1).",
+                contradiction_detected=False,
+            ),
+            ExitGateEvaluation(
+                decision=ExitGateDecision.ASK_FOLLOWUP,
+                message="Explica qué pruebas ejecutaste (intento 2).",
+                contradiction_detected=False,
+            ),
+            ExitGateEvaluation(
+                decision=ExitGateDecision.ASK_FOLLOWUP,
+                message="Aún falta contexto técnico (intento 3).",
+                contradiction_detected=False,
+            ),
+        ]
+    )
+
+    with _run_daemon_in_background_thread(
+        config=cfg,
+        socket_path=sock_path,
+        data_dir=tmp_path / "data",
+        vision_supervisor=supervisor,
+    ) as ctx:
+        runner = CliRunner()
+        user_inputs = (
+            f"{VALID_THIRD_ATTEMPT_EXPLANATION_ES}\n"
+            f"{VALID_THIRD_ATTEMPT_EXPLANATION_ES}\n"
+            f"{VALID_THIRD_ATTEMPT_EXPLANATION_ES}\n"
+            "y\n"
+        )
+        res = runner.invoke(
+            cli_module.main,
+            ["unlock", "--cli"],
+            input=user_inputs,
+        )
+        assert res.exit_code == 0, res.output
+        assert "UNLOCKED_MAX_ATTEMPTS" in res.output
+        assert len(supervisor.exit_calls) == 3
+        assert ctx["state_machine"].session.state == SessionState.IDLE
+        assert ctx["state_machine"].session.outcome == SessionOutcome.UNLOCKED_MAX_ATTEMPTS
+        assert ctx["compositor"].is_enforcing is False
+
+
+def test_cli_unlock_emergency_rejected_stays_in_loop_then_unlocks_respecting_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regresión [B-2]/[C-1]: `/emergencia` en `unlock --socket` sobrevive a REASON_REJECTED y respeta `--socket`."""
+    _isolate_cli_env(tmp_path, monkeypatch, offline_cooldown_sec=0)
+    # Socket distinto al SENTINEL_SOCKET_PATH por defecto para demostrar propagación de --socket
+    custom_sock = tmp_path / "custom_em" / "sentinel_em.sock"
+    cfg = _build_test_config(offline_cooldown_sec=0)
+    supervisor = StubExitSupervisor(
+        emergency_responses=[
+            EmergencyDecision(
+                approved=False,
+                message="El aburrimiento no constituye una emergencia real.",
+            ),
+            EmergencyDecision(
+                approved=True,
+                message="Emergencia familiar confirmada por IA. Desbloqueando.",
+            ),
+        ]
+    )
+
+    with _run_daemon_in_background_thread(
+        config=cfg,
+        socket_path=custom_sock,
+        data_dir=tmp_path / "data",
+        vision_supervisor=supervisor,
+    ) as ctx:
+        runner = CliRunner()
+        # 1) /emergencia con excusa rechazada -> permanece dentro del bucle de unlock
+        # 2) /emergencia con urgencia real -> desbloquea con ABORTED_EMERGENCY usando custom_sock
+        res = runner.invoke(
+            cli_module.main,
+            ["unlock", "--socket", str(custom_sock)],
+            input=(
+                "/emergencia\n"
+                "ya me aburri\n"
+                "/emergencia\n"
+                "Llamada médica familiar urgente\n"
+            ),
+        )
+        assert res.exit_code == 0, res.output
+        assert "no constituye una emergencia real" in res.output.lower()
+        assert "emergencia familiar confirmada" in res.output.lower()
+        assert len(supervisor.emergency_calls) == 2
+        assert ctx["state_machine"].session.state == SessionState.IDLE
+        assert ctx["state_machine"].session.outcome == SessionOutcome.ABORTED_EMERGENCY
+        assert ctx["compositor"].is_enforcing is False
+
