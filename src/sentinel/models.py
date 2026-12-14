@@ -305,6 +305,8 @@ class IPCAction(StrEnum):
       `{"unlocked": bool, "cancelled": bool, "session": dict}`
     - `logs`: `{"session_id": str | None, "limit": int | None}` ->
       `{"session_id": str | None, "entries": list[dict]}`
+    - `history`: `{"limit": int | None}` ->
+      `{"sessions": list[dict], "summary": dict}`
     - `exit_gate_status`: `{}` ->
       `{"locked": bool, "session": dict, "summary": dict, "attempts": int, "max_ai_attempts": int, "conversation": list[dict], "offline_mode_active": bool, "offline_min_chars": int, "offline_min_unique_words": int, "offline_cooldown_sec": int, "offline_token": str | None, "offline_remaining_wait_sec": float, "max_attempts_ready": bool, "max_attempts_cooldown_sec": int, "max_attempts_token": str | None, "max_attempts_remaining_wait_sec": float}`
     - `exit_gate_submit`: `{"explanation": str}` ->
@@ -325,6 +327,7 @@ class IPCAction(StrEnum):
     EMERGENCY_EVALUATE = "emergency_evaluate"
     EMERGENCY_CONFIRM = "emergency_confirm"
     LOGS = "logs"
+    HISTORY = "history"
     EXIT_GATE_STATUS = "exit_gate_status"
     EXIT_GATE_SUBMIT = "exit_gate_submit"
     EXIT_GATE_OFFLINE_UNLOCK = "exit_gate_offline_unlock"
@@ -988,3 +991,79 @@ class IPCResponse:
             error_code=str(raw["error_code"]) if raw.get("error_code") is not None else None,
             request_id=str(raw["request_id"]) if raw.get("request_id") is not None else None,
         )
+
+
+def build_status_bar_fields(
+    session_dict: dict[str, Any],
+    *,
+    daemon_running: bool,
+    guard_active: bool = False,
+) -> dict[str, Any]:
+    """Genera campos listos para widgets de KDE Plasma y módulos custom de Waybar."""
+    state = str(session_dict.get("state", SessionState.IDLE))
+    profile = str(session_dict.get("profile_name") or "").strip()
+    task = str(session_dict.get("task_description") or "").strip()
+    strikes = int(session_dict.get("strikes") or 0)
+    blocked = int(session_dict.get("blocked_attempts") or 0)
+    planned = int(session_dict.get("planned_duration_seconds") or 0)
+    remaining = float(session_dict.get("remaining_work_seconds") or 0.0)
+    remaining_fmt = str(session_dict.get("remaining_formatted") or format_duration(remaining))
+
+    daemon_label = "activo" if daemon_running else "detenido"
+    guard_label = "activo" if guard_active else "inactivo"
+
+    if state == str(SessionState.IDLE):
+        return {
+            "text": "Sentinel: inactivo" if daemon_running else "Sentinel: apagado",
+            "tooltip": (
+                f"Sentinel — Sin sesión activa\n"
+                f"Demonio: {daemon_label} | Guardián root: {guard_label}"
+            ),
+            "alt": "idle",
+            "class": "idle" if daemon_running else "stopped",
+            "percentage": 0,
+        }
+
+    if state == str(SessionState.LOCKED_PENDING_EXPLANATION):
+        percentage = 100
+        text = f"📝 Puerta de Salida ({profile})" if profile else "📝 Puerta de Salida"
+        alt = "locked"
+        css_class = "locked"
+    elif state in {str(SessionState.PAUSED_OFF_TASK), str(SessionState.PAUSED_SYSTEM)}:
+        percentage = (
+            int(round(max(0.0, min(100.0, ((planned - remaining) / planned) * 100.0))))
+            if planned > 0
+            else 0
+        )
+        text = f"⏸ {profile} {remaining_fmt}" if profile else f"⏸ {remaining_fmt}"
+        alt = (
+            "paused_off_task"
+            if state == str(SessionState.PAUSED_OFF_TASK)
+            else "paused_system"
+        )
+        css_class = "paused"
+    else:
+        percentage = (
+            int(round(max(0.0, min(100.0, ((planned - remaining) / planned) * 100.0))))
+            if planned > 0
+            else 0
+        )
+        text = f"🔒 {profile} {remaining_fmt}" if profile else f"🔒 {remaining_fmt}"
+        alt = "active"
+        css_class = "active"
+
+    tooltip_lines = [
+        f"Estado: {state} ({percentage}%)",
+        f"Perfil: {profile or '-'}",
+        f"Tarea: {task or '-'}",
+        f"Restante: {remaining_fmt} / {format_duration(planned)}",
+        f"Strikes: {strikes} | Bloqueos: {blocked}",
+        f"Demonio: {daemon_label} | Guardián root: {guard_label}",
+    ]
+    return {
+        "text": text,
+        "tooltip": "\n".join(tooltip_lines),
+        "alt": alt,
+        "class": css_class,
+        "percentage": percentage,
+    }

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sentinel"
-version = "0.3.0"
+version = "0.4.0"
 description = "Bloqueador temporal de productividad para Linux Wayland (KDE Plasma 6 y Hyprland) con supervisión IA en RAM"
 readme = "PLAN.md"
 requires-python = ">=3.12"
@@ -34,6 +34,7 @@ phase3 = [
 sentinel = "sentinel.cli:main"
 sentineld = "sentinel.daemon.server:main"
 sentinel-ui = "sentinel.ui.exit_gate:main"
+sentinel-guard = "sentinel.guard.daemon:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

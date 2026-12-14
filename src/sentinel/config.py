@@ -107,6 +107,22 @@ def get_shm_dir() -> Path:
     return Path(f"/dev/shm/sentinel_{os.getuid()}")
 
 
+def get_guard_socket_path() -> Path:
+    """Ruta del Unix Domain Socket del guardián privilegiado (`/run/sentinel/guard.sock`)."""
+    override = os.environ.get("SENTINEL_GUARD_SOCKET")
+    if override:
+        return Path(override).expanduser()
+    return Path("/run/sentinel/guard.sock")
+
+
+def get_guard_state_path() -> Path:
+    """Ruta al estado autoritativo custodiado por root (`/var/lib/sentinel/session.json`)."""
+    override = os.environ.get("SENTINEL_GUARD_STATE_PATH")
+    if override:
+        return Path(override).expanduser()
+    return Path("/var/lib/sentinel/session.json")
+
+
 def get_bundled_example_config_path() -> Path | None:
     """Localiza `config/config.example.toml` en el árbol del proyecto si está disponible."""
     # `src/sentinel/config.py` -> parents[2] es la raíz del repositorio en editable/source tree

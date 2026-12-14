@@ -10,6 +10,8 @@ de Fase 1 y Fase 2 (PLAN.md §7.1, D-11, D-12, D-15, D-16):
 - `sentinel emergency-unlock [-r TEXT] [-y]`
 - `sentinel auth set-key` / `sentinel auth status` / `sentinel auth clear`
 - `sentinel logs [--last] [--session ID] [-n LIMIT] [--json]`
+- `sentinel history [-n LIMIT] [--json]`
+- `sentinel unlock [--cli]`
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ from sentinel.compositors import create_compositor_adapter, detect_compositor
 from sentinel.config import (
     AppConfig,
     ConfigError,
+    get_guard_socket_path,
     get_socket_path,
     get_state_path,
     load_config,
@@ -58,6 +61,7 @@ from sentinel.models import (
     SessionRecord,
     SessionState,
     WindowInfo,
+    build_status_bar_fields,
     format_duration,
     is_substantive_third_attempt,
     parse_duration,
@@ -168,6 +172,22 @@ def ensure_daemon_running(
 # ---------------------------------------------------------------------------
 # Auxiliares de UI y Fallback Local
 # ---------------------------------------------------------------------------
+
+
+def _is_guard_socket_active_sync(timeout: float = 0.25) -> bool:
+    """Comprueba rápidamente sin bloquear si `sentinel-guard` responde en su Unix socket."""
+    guard_sock = get_guard_socket_path()
+    if not guard_sock.exists():
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(str(guard_sock))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
 
 
 def _load_local_session_readonly() -> SessionRecord:
@@ -382,17 +402,36 @@ def status_cmd(as_json: bool) -> None:
             raise click.ClickException(resp.error or "Error consultando el estado.")
         payload: dict[str, Any] = dict(resp.data)
         payload["daemon_running"] = True
+        guard_active = bool(payload.get("guard_active", False))
+        session_dict = dict(payload.get("session") or {})
+        bar_fields = build_status_bar_fields(
+            session_dict,
+            daemon_running=True,
+            guard_active=guard_active,
+        )
+        for key, value in bar_fields.items():
+            payload.setdefault(key, value)
+        payload.setdefault("guard_active", guard_active)
     except DaemonUnavailableError:
         record = _load_local_session_readonly()
         dev_remaining: float | None = None
         if record.dev_timeout_seconds is not None and record.is_enforcing:
             dev_remaining = max(0.0, float(record.dev_timeout_seconds) - record.dev_elapsed_seconds)
+        guard_active = _is_guard_socket_active_sync()
+        session_dict = record.to_dict()
+        bar_fields = build_status_bar_fields(
+            session_dict,
+            daemon_running=False,
+            guard_active=guard_active,
+        )
         payload = {
             "daemon_running": False,
             "compositor": str(detect_compositor()),
             "enforcing": False,
             "dev_remaining_seconds": dev_remaining,
-            "session": record.to_dict(),
+            "guard_active": guard_active,
+            "session": session_dict,
+            **bar_fields,
         }
 
     if as_json:
@@ -769,11 +808,30 @@ def emergency_unlock_cmd(
 
         machine = SessionStateMachine()
         machine.load_or_init()
+        guard_sock_path = get_guard_socket_path()
+        if machine.session.state == SessionState.IDLE and guard_sock_path.exists():
+            from sentinel.guard.client import read_authoritative_session
+
+            auth_rec, _ = read_authoritative_session()
+            if auth_rec is not None and auth_rec.is_enforcing:
+                machine.restore_authoritative_session(auth_rec)
+
         if machine.session.state != SessionState.IDLE:
             try:
                 machine.abort_emergency(reason_clean)
             except StateTransitionError:
                 pass
+
+        if guard_sock_path.exists() and machine.session.session_id:
+            from sentinel.guard.client import GuardClient
+
+            async def _end_guard_standalone() -> None:
+                await GuardClient(socket_path=guard_sock_path).end_session(machine.session)
+
+            try:
+                asyncio.run(_end_guard_standalone())
+            except Exception as exc:
+                console.print(f"[yellow]Aviso notificando a sentinel-guard: {exc}[/yellow]")
 
         try:
             purge_shm_dir()
@@ -1154,6 +1212,131 @@ def logs_cmd(
             active_app,
             _format_log_summary(entry),
             _format_log_strikes(entry),
+        )
+
+    console.print(table)
+
+
+# ---------------------------------------------------------------------------
+# sentinel history (Fase 4 — Estadísticas, sesiones y rachas, PLAN.md §7.1)
+# ---------------------------------------------------------------------------
+
+
+def _format_history_date(raw_ts: str | None) -> str:
+    if not raw_ts:
+        return "-"
+    text = str(raw_ts).strip()
+    if "T" in text:
+        date_part, time_part = text.split("T", 1)
+        return f"{date_part} {time_part[:5]}"
+    return text[:16]
+
+
+def _format_history_outcome(item: dict[str, Any]) -> str:
+    outcome = item.get("outcome")
+    if outcome == str(SessionOutcome.COMPLETED):
+        return "[green]COMPLETED[/green]"
+    if outcome == str(SessionOutcome.UNLOCKED_OFFLINE_FALLBACK):
+        return "[cyan]UNLOCKED_OFFLINE[/cyan]"
+    if outcome == str(SessionOutcome.UNLOCKED_MAX_ATTEMPTS):
+        return "[cyan]UNLOCKED_MAX_ATTEMPTS[/cyan]"
+    if outcome == str(SessionOutcome.ABORTED_EMERGENCY):
+        return "[bold red]ABORTED_EMERGENCY[/bold red]"
+    if outcome == str(SessionOutcome.ABORTED_DEV_TIMEOUT):
+        return "[yellow]DEV_TIMEOUT[/yellow]"
+    return f"[dim]{item.get('state') or 'EN_CURSO'}[/dim]"
+
+
+@main.command("history")
+@click.option(
+    "-n",
+    "--limit",
+    type=int,
+    default=20,
+    show_default=True,
+    help="Número máximo de sesiones recientes a mostrar.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Imprimir historial y rachas en JSON puro.",
+)
+def history_cmd(limit: int, as_json: bool) -> None:
+    """Muestra el historial de sesiones pasadas, tiempo enfocado y rachas."""
+    if limit < 1:
+        raise click.BadParameter("El límite debe ser >= 1.", param_hint="'-n' / '--limit'")
+
+    console = _get_console()
+    sock_path = get_socket_path()
+
+    try:
+        resp = send_ipc_request(
+            IPCAction.HISTORY,
+            {"limit": limit},
+            socket_path=sock_path,
+            timeout=5.0,
+        )
+        if not resp.ok:
+            raise click.ClickException(resp.error or "Error consultando el historial de sesiones.")
+        history_data = dict(resp.data)
+    except DaemonUnavailableError:
+        machine = SessionStateMachine()
+        history_data = machine.read_session_history(limit=limit)
+
+    if as_json:
+        click.echo(json.dumps(history_data, ensure_ascii=False))
+        return
+
+    summary = dict(history_data.get("summary") or {})
+    sessions = list(history_data.get("sessions") or [])
+
+    summary_lines = [
+        (
+            f"[bold]Racha actual:[/bold] {summary.get('current_streak', 0)}   "
+            f"[bold]Mejor racha:[/bold] {summary.get('best_streak', 0)}   "
+            f"[bold]Tiempo enfocado total:[/bold] {summary.get('total_focused_formatted', '0s')}"
+        ),
+        (
+            f"[bold]Sesiones totales:[/bold] {summary.get('total_sessions', 0)}   "
+            f"[bold]Completadas:[/bold] {summary.get('completed_sessions', 0)}   "
+            f"[bold]Abortadas (emergencia):[/bold] {summary.get('aborted_sessions', 0)}"
+        ),
+    ]
+    console.print(Panel("\n".join(summary_lines), title="Resumen histórico de Sentinel", border_style="cyan"))
+
+    if not sessions:
+        console.print(
+            Panel(
+                "Todavía no hay sesiones registradas en el historial.",
+                title="Historial vacío",
+                border_style="yellow",
+            )
+        )
+        return
+
+    table = Table(title=f"Últimas {len(sessions)} sesión(es)")
+    table.add_column("Inicio (UTC)", style="dim")
+    table.add_column("Perfil", style="bold cyan", no_wrap=True)
+    table.add_column("Tarea", min_width=18, ratio=2)
+    table.add_column("Dur.", justify="right")
+    table.add_column("Resultado")
+    table.add_column("Strikes", justify="right")
+    table.add_column("Cheq.", justify="right")
+
+    for item in sessions:
+        task_text = str(item.get("task_description") or "-")
+        if len(task_text) > 48:
+            task_text = task_text[:45] + "..."
+        table.add_row(
+            _format_history_date(item.get("started_at") or item.get("last_event_at")),
+            str(item.get("profile_name") or "-"),
+            task_text,
+            str(item.get("planned_formatted") or format_duration(item.get("planned_duration_seconds") or 0)),
+            _format_history_outcome(item),
+            str(item.get("strikes") or 0),
+            str(item.get("checks_performed") or 0),
         )
 
     console.print(table)

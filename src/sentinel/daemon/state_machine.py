@@ -682,6 +682,232 @@ class SessionStateMachine:
 
         self.persist()
 
+    def restore_authoritative_session(self, record: SessionRecord) -> SessionRecord:
+        """Restaura el estado de sesión desde la copia autoritativa de `sentinel-guard`."""
+        restored = SessionRecord.from_dict(record.to_dict())
+        self._session = restored
+        self._loaded = True
+        self._last_tick_monotonic = self._clock_monotonic()
+        self._unsaved_elapsed = 0.0
+        self.persist()
+        return self._session
+
+    def read_session_history(self, *, limit: int = 30) -> dict[str, Any]:
+        """Reconstruye el historial de sesiones y métricas de racha desde `sessions/*.jsonl`."""
+        completed_outcomes = {
+            str(SessionOutcome.COMPLETED),
+            str(SessionOutcome.UNLOCKED_OFFLINE_FALLBACK),
+            str(SessionOutcome.UNLOCKED_MAX_ATTEMPTS),
+        }
+        terminal_events = {
+            "session_completed",
+            "exit_explanation_approved",
+            "aborted_emergency",
+            "dev_timeout_expired",
+        }
+
+        all_sessions: list[dict[str, Any]] = []
+        if self._sessions_dir.is_dir():
+            for log_path in self._sessions_dir.glob("*.jsonl"):
+                if not log_path.is_file():
+                    continue
+                try:
+                    lines = log_path.read_text(encoding="utf-8").splitlines()
+                except OSError as exc:
+                    logger.warning("No se pudo leer historial %s: %s", log_path, exc)
+                    continue
+
+                entries: list[dict[str, Any]] = []
+                for raw_line in lines:
+                    text = raw_line.strip()
+                    if not text:
+                        continue
+                    try:
+                        parsed = json.loads(text)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed, dict):
+                        entries.append(parsed)
+
+                if not entries:
+                    continue
+
+                session_id = log_path.stem
+                started_at: str | None = None
+                ended_at: str | None = None
+                last_event_at: str | None = None
+                profile_name = ""
+                task_description = ""
+                planned_duration_seconds = 0
+                remaining_work_seconds = 0.0
+                latest_state = str(SessionState.IDLE)
+                outcome: str | None = None
+                emergency_reason: str | None = None
+                strikes = 0
+                blocked_attempts = 0
+                checks_performed = 0
+                on_task_count = 0
+                off_task_count = 0
+                uncertain_count = 0
+                skipped_offline_count = 0
+
+                for entry in entries:
+                    ts = str(entry.get("timestamp") or "").strip()
+                    if ts:
+                        if started_at is None:
+                            started_at = ts
+                        last_event_at = ts
+
+                    if entry.get("session_id"):
+                        session_id = str(entry["session_id"])
+
+                    event_name = str(entry.get("event") or "").strip()
+                    if event_name == "session_started" and ts:
+                        started_at = ts
+
+                    if entry.get("profile_name") and not profile_name:
+                        profile_name = str(entry["profile_name"])
+                    if entry.get("task_description") and not task_description:
+                        task_description = str(entry["task_description"])
+                    if entry.get("planned_duration_seconds") is not None:
+                        planned_duration_seconds = max(
+                            planned_duration_seconds,
+                            int(entry["planned_duration_seconds"] or 0),
+                        )
+                    if entry.get("remaining_work_seconds") is not None:
+                        remaining_work_seconds = float(entry["remaining_work_seconds"])
+
+                    if entry.get("state"):
+                        latest_state = str(entry["state"])
+                    if entry.get("outcome"):
+                        outcome = str(entry["outcome"])
+                    if entry.get("emergency_reason"):
+                        emergency_reason = str(entry["emergency_reason"])
+                    if entry.get("reason") and event_name == "aborted_emergency":
+                        emergency_reason = str(entry["reason"])
+
+                    strikes = max(
+                        strikes,
+                        int(entry.get("strikes") or 0),
+                        int(entry.get("strike_number") or 0),
+                    )
+                    blocked_attempts = max(
+                        blocked_attempts,
+                        int(entry.get("blocked_attempts") or 0),
+                    )
+
+                    if event_name in terminal_events and ts:
+                        ended_at = ts
+
+                    verdict = entry.get("verdict")
+                    if event_name == "supervision_check" or verdict is not None:
+                        checks_performed += 1
+                        verdict_str = str(verdict or "").strip().upper()
+                        if verdict_str == str(SupervisionVerdict.ON_TASK):
+                            on_task_count += 1
+                        elif verdict_str == str(SupervisionVerdict.OFF_TASK):
+                            off_task_count += 1
+                        elif verdict_str == str(SupervisionVerdict.UNCERTAIN):
+                            uncertain_count += 1
+                        elif verdict_str == str(SupervisionVerdict.SKIPPED_OFFLINE):
+                            skipped_offline_count += 1
+
+                if (
+                    self._session.session_id == session_id
+                    and self._session.state != SessionState.IDLE
+                ):
+                    latest_state = str(self._session.state)
+                    strikes = max(strikes, self._session.strikes)
+                    blocked_attempts = max(blocked_attempts, self._session.blocked_attempts)
+                    remaining_work_seconds = float(self._session.remaining_work_seconds)
+                    if self._session.profile_name:
+                        profile_name = self._session.profile_name
+                    if self._session.task_description:
+                        task_description = self._session.task_description
+                    if self._session.planned_duration_seconds > 0:
+                        planned_duration_seconds = self._session.planned_duration_seconds
+
+                if outcome in completed_outcomes:
+                    focused_seconds = max(0, planned_duration_seconds)
+                else:
+                    focused_seconds = max(
+                        0,
+                        int(round(float(planned_duration_seconds) - float(remaining_work_seconds))),
+                    )
+
+                all_sessions.append(
+                    {
+                        "session_id": session_id,
+                        "started_at": started_at,
+                        "ended_at": ended_at,
+                        "last_event_at": last_event_at or started_at,
+                        "profile_name": profile_name,
+                        "task_description": task_description,
+                        "planned_duration_seconds": planned_duration_seconds,
+                        "planned_formatted": format_duration(planned_duration_seconds),
+                        "focused_seconds": focused_seconds,
+                        "focused_formatted": format_duration(focused_seconds),
+                        "state": latest_state,
+                        "outcome": outcome,
+                        "emergency_reason": emergency_reason,
+                        "strikes": strikes,
+                        "blocked_attempts": blocked_attempts,
+                        "checks_performed": checks_performed,
+                        "on_task_count": on_task_count,
+                        "off_task_count": off_task_count,
+                        "uncertain_count": uncertain_count,
+                        "skipped_offline_count": skipped_offline_count,
+                    }
+                )
+
+        all_sessions.sort(
+            key=lambda item: (
+                str(item.get("started_at") or item.get("last_event_at") or ""),
+                str(item.get("session_id") or ""),
+            )
+        )
+
+        current_streak = 0
+        best_streak = 0
+        completed_sessions = 0
+        aborted_sessions = 0
+        dev_timeout_sessions = 0
+        active_sessions = 0
+        total_focused_seconds = 0
+
+        for item in all_sessions:
+            outcome = item.get("outcome")
+            total_focused_seconds += int(item.get("focused_seconds") or 0)
+            if outcome in completed_outcomes:
+                completed_sessions += 1
+                current_streak += 1
+                best_streak = max(best_streak, current_streak)
+            elif outcome == str(SessionOutcome.ABORTED_EMERGENCY):
+                aborted_sessions += 1
+                current_streak = 0
+            elif outcome == str(SessionOutcome.ABORTED_DEV_TIMEOUT):
+                dev_timeout_sessions += 1
+            elif item.get("state") != str(SessionState.IDLE):
+                active_sessions += 1
+
+        newest_first = list(reversed(all_sessions))
+        limited = newest_first[:limit] if limit > 0 else []
+
+        return {
+            "sessions": limited,
+            "summary": {
+                "total_sessions": len(all_sessions),
+                "completed_sessions": completed_sessions,
+                "aborted_sessions": aborted_sessions,
+                "dev_timeout_sessions": dev_timeout_sessions,
+                "active_sessions": active_sessions,
+                "total_focused_seconds": total_focused_seconds,
+                "total_focused_formatted": format_duration(total_focused_seconds),
+                "current_streak": current_streak,
+                "best_streak": best_streak,
+            },
+        }
+
     def read_session_logs(
         self,
         session_id: str | None = None,

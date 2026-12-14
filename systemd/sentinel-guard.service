@@ -1,0 +1,24 @@
+[Unit]
+Description=Sentinel Guard — Guardián privilegiado mínimo (/etc/hosts, DoH y watchdog)
+Documentation=https://github.com/DiosHorus/Sentinel
+After=local-fs.target systemd-resolved.service
+Wants=systemd-resolved.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/local/bin/sentinel-guard --uid 1000
+RuntimeDirectory=sentinel
+RuntimeDirectoryMode=0755
+StateDirectory=sentinel
+StateDirectoryMode=0755
+Restart=always
+RestartSec=1
+StartLimitIntervalSec=0
+PrivateNetwork=yes
+PrivateTmp=yes
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

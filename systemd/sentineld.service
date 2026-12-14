@@ -1,0 +1,16 @@
+[Unit]
+Description=Sentinel — Demonio de productividad en sesión Wayland (KWin 6 / Hyprland)
+Documentation=https://github.com/DiosHorus/Sentinel
+After=graphical-session.target dbus.socket
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sentineld
+Restart=always
+RestartSec=1
+StartLimitIntervalSec=0
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=graphical-session.target

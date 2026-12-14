@@ -43,6 +43,7 @@ from sentinel.compositors import (
 from sentinel.config import (
     AppConfig,
     ConfigError,
+    get_guard_socket_path,
     get_shm_dir,
     get_socket_path,
     load_config,
@@ -50,6 +51,7 @@ from sentinel.config import (
 from sentinel.daemon.power_monitor import PowerMonitor
 from sentinel.daemon.scheduler import SupervisorScheduler
 from sentinel.daemon.state_machine import SessionStateMachine, StateTransitionError
+from sentinel.guard.client import GuardClient
 from sentinel.models import (
     BlockAction,
     CompositorKind,
@@ -65,6 +67,7 @@ from sentinel.models import (
     SessionRecord,
     SessionState,
     WindowBlockEvent,
+    build_status_bar_fields,
     format_duration,
     is_substantive_third_attempt,
     normalize_app_id,
@@ -463,6 +466,24 @@ async def run_doctor_checks(
         )
     )
 
+    # 11. Socket de sentinel-guard (root, opcional en Fase 4)
+    guard_socket = get_guard_socket_path()
+    guard_active = await _is_unix_socket_active(guard_socket)
+    if guard_active:
+        guard_detail = f"Activo y custodiando en {guard_socket}"
+    elif guard_socket.exists():
+        guard_detail = f"Socket huérfano en {guard_socket} (sentinel-guard no responde)"
+    else:
+        guard_detail = f"Servicio root no iniciado ({guard_socket} no existe)"
+    checks.append(
+        DoctorCheck(
+            name="Guardián root (sentinel-guard)",
+            ok=guard_active,
+            detail=guard_detail,
+            required=False,
+        )
+    )
+
     return checks
 
 
@@ -484,6 +505,8 @@ class SentinelDaemon:
         ai_emergency_evaluator: EmergencyEvaluator | None = None,
         ui_launcher: Callable[[], Awaitable[bool] | bool] | None = None,
         launch_ui_enabled: bool | None = None,
+        guard_client: GuardClient | None = None,
+        guard_enabled: bool | None = None,
         notify_enabled: bool = True,
         tick_interval_sec: float = 1.0,
         clock_monotonic: Callable[[], float] | None = None,
@@ -584,6 +607,49 @@ class SentinelDaemon:
         self._ui_process: asyncio.subprocess.Process | None = None
         self._notify_debounce: dict[str, float] = {}
         self._notify_missing_logged: bool = False
+        if guard_client is not None:
+            self.guard_client: GuardClient = guard_client
+            self._guard_enabled: bool = True
+        else:
+            self.guard_client = GuardClient()
+            if guard_enabled is not None:
+                self._guard_enabled = bool(guard_enabled)
+            elif os.environ.get("SENTINEL_GUARD_SOCKET"):
+                self._guard_enabled = True
+            elif self.compositor.kind == CompositorKind.UNKNOWN:
+                self._guard_enabled = False
+            else:
+                self._guard_enabled = True
+        self._last_guard_synced_signature: tuple[str, int, str] | None = None
+
+    def _blocked_domains_for_session(self, session: SessionRecord) -> list[str]:
+        if not session.profile_name:
+            return []
+        try:
+            return list(self.config.get_profile(session.profile_name).blocked_domains)
+        except ConfigError:
+            return []
+
+    async def _sync_guard_session(
+        self,
+        session: SessionRecord,
+        *,
+        force: bool = False,
+    ) -> None:
+        if not self._guard_enabled or not session.is_enforcing:
+            return
+        sig = (session.session_id, int(session.strikes), str(session.state))
+        if not force and self._last_guard_synced_signature == sig:
+            return
+        domains = self._blocked_domains_for_session(session)
+        if await self.guard_client.sync_session(session, blocked_domains=domains):
+            self._last_guard_synced_signature = sig
+
+    async def _sync_guard_end(self, session: SessionRecord) -> None:
+        self._last_guard_synced_signature = None
+        if not self._guard_enabled:
+            return
+        await self.guard_client.end_session(session)
 
     def _safe_purge_shm(self) -> None:
         """Purga `/dev/shm/sentinel_<uid>` ignorando errores si el directorio no existe (PLAN §3.5)."""
@@ -621,6 +687,28 @@ class SentinelDaemon:
         if self.state_machine.tamper_detected:
             logger.warning("Se detectó manipulación en session.json; estado restaurado con seguridad.")
 
+        if self._guard_enabled and not session.is_enforcing:
+            auth_session: SessionRecord | None = None
+            guard_status = await self.guard_client.get_status()
+            if guard_status and isinstance(guard_status.get("session"), dict):
+                try:
+                    candidate = SessionRecord.from_dict(guard_status["session"])
+                    if candidate.is_enforcing:
+                        auth_session = candidate
+                except (ValueError, TypeError, KeyError):
+                    auth_session = None
+            else:
+                file_candidate, _ = self.guard_client.read_authoritative_state()
+                if file_candidate is not None and file_candidate.is_enforcing:
+                    auth_session = file_candidate
+
+            if auth_session is not None:
+                logger.warning(
+                    "Estado local estaba en IDLE pero sentinel-guard custodia sesión activa %s; restaurando.",
+                    auth_session.session_id,
+                )
+                session = self.state_machine.restore_authoritative_session(auth_session)
+
         block_cb: BlockEventCallback = self._on_window_blocked
         self.compositor.set_block_callback(block_cb)
         await self.compositor.initialize()
@@ -637,6 +725,7 @@ class SentinelDaemon:
                 session,
                 exit_gate_only=(session.state == SessionState.LOCKED_PENDING_EXPLANATION),
             )
+            await self._sync_guard_session(session, force=True)
 
         self.power_monitor.set_callback(self._on_power_state_changed)
         await self.power_monitor.start()
@@ -847,6 +936,7 @@ class SentinelDaemon:
             IPCAction.EMERGENCY_EVALUATE: self._handle_emergency_evaluate,
             IPCAction.EMERGENCY_CONFIRM: self._handle_emergency_confirm,
             IPCAction.LOGS: self._handle_logs,
+            IPCAction.HISTORY: self._handle_history,
             IPCAction.EXIT_GATE_STATUS: self._handle_exit_gate_status,
             IPCAction.EXIT_GATE_SUBMIT: self._handle_exit_gate_submit,
             IPCAction.EXIT_GATE_OFFLINE_UNLOCK: self._handle_exit_gate_offline_unlock,
@@ -877,13 +967,24 @@ class SentinelDaemon:
 
     async def _handle_status(self, req: IPCRequest) -> IPCResponse:
         session = self.state_machine.session
+        session_dict = session.to_dict()
+        guard_active = (
+            await self.guard_client.is_available() if self._guard_enabled else False
+        )
+        bar_fields = build_status_bar_fields(
+            session_dict,
+            daemon_running=True,
+            guard_active=guard_active,
+        )
         return IPCResponse(
             ok=True,
             data={
-                "session": session.to_dict(),
+                "session": session_dict,
                 "compositor": str(self.compositor.kind),
                 "enforcing": bool(self.compositor.is_enforcing),
                 "dev_remaining_seconds": self.state_machine.dev_remaining_seconds,
+                "guard_active": guard_active,
+                **bar_fields,
             },
             request_id=req.request_id,
         )
@@ -982,6 +1083,7 @@ class SentinelDaemon:
                 request_id=req.request_id,
             )
 
+        await self._sync_guard_session(session, force=True)
         self._active_challenge = None
         self._offline_exit_challenge = None
         self._max_attempts_challenge = None
@@ -1144,6 +1246,7 @@ class SentinelDaemon:
                     self._max_attempts_challenge = None
                     session = self.state_machine.abort_emergency(reason)
                     await self._stop_compositor_enforcement()
+                    await self._sync_guard_end(session)
                     self._safe_purge_shm()
                     self._schedule_notify(
                         "sentinel",
@@ -1281,6 +1384,7 @@ class SentinelDaemon:
 
         session = self.state_machine.abort_emergency(final_reason)
         await self._stop_compositor_enforcement()
+        await self._sync_guard_end(session)
         self._safe_purge_shm()
         self._schedule_notify(
             "sentinel",
@@ -1328,6 +1432,27 @@ class SentinelDaemon:
                 "session_id": resolved_id,
                 "entries": entries,
             },
+            request_id=req.request_id,
+        )
+
+    async def _handle_history(self, req: IPCRequest) -> IPCResponse:
+        raw_limit = req.params.get("limit", 30)
+        if raw_limit is None:
+            limit = 30
+        else:
+            if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 0:
+                return IPCResponse(
+                    ok=False,
+                    error="El parámetro 'limit' debe ser un entero >= 0.",
+                    error_code="INVALID_PARAMS",
+                    request_id=req.request_id,
+                )
+            limit = raw_limit
+
+        history_data = self.state_machine.read_session_history(limit=limit)
+        return IPCResponse(
+            ok=True,
+            data=history_data,
             request_id=req.request_id,
         )
 
@@ -1614,6 +1739,7 @@ class SentinelDaemon:
                 explanation=explanation,
             )
             await self._stop_compositor_enforcement()
+            await self._sync_guard_end(completed_session)
             self._safe_purge_shm()
             self._active_challenge = None
             self._clear_exit_gate_challenges()
@@ -1770,6 +1896,7 @@ class SentinelDaemon:
             explanation=explanation,
         )
         await self._stop_compositor_enforcement()
+        await self._sync_guard_end(unlocked_session)
         self._safe_purge_shm()
         self._active_challenge = None
         self._clear_exit_gate_challenges()
@@ -1874,6 +2001,7 @@ class SentinelDaemon:
             explanation=final_explanation,
         )
         await self._stop_compositor_enforcement()
+        await self._sync_guard_end(unlocked_session)
         self._safe_purge_shm()
         self._active_challenge = None
         self._clear_exit_gate_challenges()
@@ -1920,6 +2048,7 @@ class SentinelDaemon:
                 self._active_challenge = None
                 self._clear_exit_gate_challenges()
                 await self._stop_compositor_enforcement()
+                await self._sync_guard_end(session)
                 self._safe_purge_shm()
                 self._schedule_notify(
                     "sentinel",
@@ -1930,6 +2059,7 @@ class SentinelDaemon:
                 self._active_challenge = None
                 self._clear_exit_gate_challenges()
                 await self._stop_compositor_enforcement()
+                await self._sync_guard_end(session)
                 self._safe_purge_shm()
                 self._schedule_notify(
                     "sentinel",
@@ -1939,12 +2069,15 @@ class SentinelDaemon:
             elif event == "timer_expired_locked":
                 self._clear_exit_gate_challenges()
                 await self._start_compositor_enforcement(session, exit_gate_only=True)
+                await self._sync_guard_session(session, force=True)
                 self._schedule_notify(
                     "sentinel",
                     "🔒 Tiempo cumplido. Completa la Puerta de Salida para desbloquear.",
                     urgency="critical",
                 )
                 await self._launch_exit_gate_ui()
+        if session.is_enforcing:
+            await self._sync_guard_session(session)
         return events
 
     async def _start_compositor_enforcement(

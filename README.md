@@ -8,7 +8,7 @@
 [![Wayland](https://img.shields.io/badge/Wayland-KDE%20Plasma%206%20%7C%20Hyprland-blueviolet)](https://wayland.freedesktop.org/)
 [![UI](https://img.shields.io/badge/UI-PyQt6-41CD52?logo=qt&logoColor=white)](https://riverbankcomputing.com/software/pyqt/)
 [![AI](https://img.shields.io/badge/Vision%20AI-Gemini%202.5%20Flash-4285F4?logo=googlegemini&logoColor=white)](https://ai.google.dev/)
-[![Tests](https://img.shields.io/badge/pytest-131%20passed-success)](tests/)
+[![Tests](https://img.shields.io/badge/pytest-154%20passed-success)](tests/)
 
 </div>
 
@@ -31,7 +31,7 @@ La mayoría de bloqueadores de productividad fallan por dos extremos: o son fác
 
 ### 1. Arquitectura general
 
-Sentinel separa el núcleo de sesión gráfica del futuro guardián privilegiado para respetar el modelo de seguridad de Wayland:
+Sentinel separa completamente el núcleo de sesión gráfica del guardián privilegiado mínimo para respetar el modelo de seguridad de Wayland:
 
 ```mermaid
 flowchart TB
@@ -44,6 +44,12 @@ flowchart TB
         Wallet["KDE Wallet / secrets.env (0600)"]
     end
 
+    subgraph Guard["Privilegios Mínimos (root, PrivateNetwork=yes)"]
+        SG["sentinel-guard (sin red ni IA)"]
+        Hosts["/etc/hosts + DoH canario"]
+        State["/var/lib/sentinel/session.json (0644)"]
+    end
+
     Cloud["API Visión / Texto (Gemini 2.5 Flash)"]
 
     CLI <-->|"Unix Socket NDJSON\n$XDG_RUNTIME_DIR/sentinel.sock"| Daemon
@@ -52,6 +58,10 @@ flowchart TB
     Daemon --> Cap
     Daemon --> Wallet
     Daemon <-->|"HTTPS TLS (Structured Outputs)"| Cloud
+    Daemon <-->|"Unix Socket SO_PEERCRED\n/run/sentinel/guard.sock"| SG
+    SG --> Hosts
+    SG --> State
+    SG -.->|"Watchdog <3s"| Daemon
 ```
 
 ### 2. Ciclo de vida de una sesión
@@ -90,12 +100,16 @@ stateDiagram-v2
   - Cruza tu explicación contra el log textual `.jsonl` de la sesión sin revelar pistas literales si detecta contradicción.
   - **Anti-rigidez:** tras 3 intentos sustantivos (`>150` chars coherentes), habilita **Desbloqueo por Reflexión Forzada** tras 120s. Si falla la red/API, conmuta a **Modo Validación Offline** (mínimo 250 caracteres, 25 palabras únicas, filtro anti-relleno y 60s de espera).
   - **Emergencia (`D-16`):** `sentinel emergency-unlock` o botón *Emergencia* en la UI evalúa el motivo con IA en `<= 8s` (o activa respaldo local de `30s` + confirmación simple).
+- **Guardián mínimo (`sentinel-guard`) y bloqueo de dominios (`D-02`, `D-14`, `D-15`):**
+  - Proceso `root` aislado (`PrivateNetwork=yes`, sin red, sin IA y sin GUI) que autentica llamadas por kernel **`SO_PEERCRED`** (`UID == 1000`), custodia `/var/lib/sentinel/session.json` (`0644`) y reactiva `sentineld.service` en `<3s` si se detiene durante una sesión activa.
+  - Gestiona de forma atómica (`tmp` + `fsync` + `os.replace`) el bloque `# >>> SENTINEL-START >>>` / `# <<< SENTINEL-END <<<` en `/etc/hosts` junto al dominio canario DoH (`0.0.0.0 use-application-dns.net` y `:: use-application-dns.net`), refrescando caché con `resolvectl flush-caches` y limpiando bloques residuales al arranque si no hay sesión activa.
+  - **Regla D-15:** nunca modifica `sudo`, `pkexec` ni el cambio a TTY (`Ctrl+Alt+F3`).
 
 ---
 
 ## 📊 Estado del Proyecto
 
-### ✅ Qué está listo
+### ✅ Todas las fases completadas (1 a 4)
 
 - **Fase 1 — MVP local (Completada y validada):**
   - Configuración TOML (`config/config.example.toml`) con perfiles reales (`python`, `estudio`), modelos de sesión con firma `HMAC-SHA256` (`models.py`, `config.py`).
@@ -110,14 +124,11 @@ stateDiagram-v2
   - Ventana modal nativa en **PyQt6** (`sentinel-ui` en `src/sentinel/ui/exit_gate.py`) con resumen, historial, modo Reflexión Forzada (120s), Modo Offline (250 chars + 25 palabras únicas + filtro anti-relleno + 60s) y diálogo de Emergencia `D-16`.
   - Evaluación cruzada IA contra el log `.jsonl` sin revelar pistas literales, estado `LOCKED_PENDING_EXPLANATION` al llegar a `00:00` y comando `sentinel unlock [--cli]` funcional en entornos con o sin GUI.
   - Protección de herramientas nativas de captura/configuración en `SYSTEM_IMMUTABLE_APPS` (`spectacle`, `systemsettings`, `slurp`, `swappy`).
-  - **131 pruebas pasando** con `pytest` (`tests/`).
-
-### 🚧 Qué falta
-
-- **Fase 4 — Endurecimiento Antitrampas y `/etc/hosts` (Pendiente):**
-  - Unidad `systemd --user` (`sentineld.service`) ligada a `graphical-session.target`.
-  - Micro-servicio privilegiado `sentinel-guard.service` (`root`, sin red ni IA) para custodiar `/var/lib/sentinel/session.json`, vigilar que `sentineld` no sea detenido en sesiones activas y gestionar el bloqueo atómico en `/etc/hosts` con el dominio canario DoH (`use-application-dns.net`) y limpieza automática al arranque.
-  - Comando `sentinel history` (estadísticas y rachas).
+- **Fase 4 — Endurecimiento Antitrampas y `systemd` (Completada y verificada):**
+  - Guardián mínimo `sentinel-guard` (`src/sentinel/guard/`) sin red ni IA, verificación `SO_PEERCRED`, custodia de `/var/lib/sentinel/session.json` (`0644`), watchdog `<3s` y bloqueo atómico en `/etc/hosts` + dominio canario DoH `use-application-dns.net` + `resolvectl flush-caches`.
+  - Unidades `systemd/sentineld.service` (`systemd --user`, `WantedBy=graphical-session.target`) y `systemd/sentinel-guard.service` (`PrivateNetwork=yes`, `WantedBy=multi-user.target`) + script `scripts/install_services.sh`.
+  - Comando `sentinel history` (sesiones pasadas, tiempo enfocado y rachas) y campos listos para barras de estado (Waybar / KDE Plasma) en `sentinel status --json` (`text`, `tooltip`, `alt`, `class`, `percentage`, `guard_active`).
+  - **154 pruebas pasando** con `pytest` (`tests/`).
 
 ---
 
@@ -130,16 +141,22 @@ Sentinel/
 ├── DECISIONES.md                   # Registro de decisiones de arquitectura (D-01 a D-16)
 ├── config/
 │   └── config.example.toml         # Plantilla de configuración y perfiles
+├── systemd/
+│   ├── sentineld.service           # Unidad systemd --user (sesión gráfica)
+│   └── sentinel-guard.service      # Unidad systemd de sistema (PrivateNetwork=yes)
+├── scripts/
+│   └── install_services.sh         # Instalador/desinstalador limpio (con --dry-run)
 ├── src/sentinel/
 │   ├── cli.py                      # CLI principal (`sentinel`)
 │   ├── config.py                   # Carga/validación TOML y rutas XDG
-│   ├── models.py                   # Estados, IPC NDJSON, HMAC y validadores
+│   ├── models.py                   # Estados, IPC NDJSON, HMAC, status bar y validadores
 │   ├── ai/                         # Secretos KDE Wallet, prompts y cliente Gemini
 │   ├── capture/                    # Lotes efímeros en /dev/shm y backends spectacle/grim
 │   ├── compositors/                # Adaptadores KWin 6 (JS + D-Bus) e Hyprland (IPC)
 │   ├── daemon/                     # Demonio asyncio, state machine, power monitor y scheduler
+│   ├── guard/                      # Guardián root mínimo (hosts.py, daemon.py, client.py)
 │   └── ui/                         # Puerta de Salida modal en PyQt6 (`sentinel-ui`)
-└── tests/                          # Suite de pruebas unitarias e integración (131 tests)
+└── tests/                          # Suite de pruebas unitarias e integración (154 tests)
 ```
 
 ---
@@ -183,13 +200,27 @@ sentinel start python -d 15m -t "Practicar asyncio y pruebas en pytest" --dev-ti
 sentinel status
 sentinel status --json
 
-# 5. Revisar historial textual de supervisión y desbloquear al finalizar
+# 5. Revisar historial de supervisión, estadísticas de sesiones/rachas y desbloquear al finalizar
 sentinel logs --last
+sentinel history
 sentinel unlock           # Abre interfaz PyQt6 (o cae a --cli si no hay GUI)
 sentinel unlock --cli     # Flujo completo desde terminal / TTY
 
 # 6. Escape Hatch de emergencia (validación IA <=8s o respaldo local de 30s)
 sentinel emergency-unlock
+```
+
+### Servicios `systemd` (opcional tras revisar unidades)
+
+Antes de activar los servicios puedes inspeccionar exactamente qué hace cada acción con `--dry-run`:
+
+```bash
+# Servicio de usuario (sin root)
+./scripts/install_services.sh install-user --dry-run
+./scripts/install_services.sh install-user
+
+# Guardián root mínimo (tras revisar systemd/sentinel-guard.service)
+./scripts/install_services.sh install-guard --uid "$(id -u)" --dry-run
 ```
 
 ### Ejecutar tests
